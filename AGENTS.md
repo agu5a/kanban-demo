@@ -9,6 +9,8 @@ Minimal todo CLI (`todo.py`, stdlib only) used as a practice ground for board-dr
 - `mise run test` – `pytest -q`
 - `mise run lint` – `ruff check .` + `ruff format --check .`
 - `mise run fmt` – auto-fix formatting and lint findings
+- `python3 todo.py serve [--host 127.0.0.1] [--port 8000]` – the web board at http://127.0.0.1:8000/ (Ctrl-C
+  stops it); it uses the same store as the CLI (`$TODO_FILE`, else `data/todos.db`)
 
 ## Card workflow (human only)
 
@@ -42,6 +44,7 @@ Agents must not run these; they push, merge and edit the board.
 - Store: `$TODO_FILE` if set, otherwise `<repo>/data/todos.db` (relative to `todo.py`, not the cwd). The suffix picks
   the backend: `.db`, `.sqlite`, `.sqlite3` → SQLite (stdlib `sqlite3`), anything else → the JSON file store. An
   autouse fixture in `tests/conftest.py` points `TODO_FILE` at a `tmp_path` JSON file for every test
+- `.vscode/settings.json` – shared VS Code workspace settings: `search.exclude` keeps tool and cache folders out of search results
 
 ## Data schema
 
