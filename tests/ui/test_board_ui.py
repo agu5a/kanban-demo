@@ -625,3 +625,202 @@ def test_drag_failure_shows_alert(board_server):
         assert page.locator('section[data-status="todo"] article[data-id="2"]').count() == 1
         assert page.locator("main").evaluate("m => m.previousElementSibling.matches('.alert')")
         browser.close()
+
+
+def _edit_store():
+    return {
+        "version": 3,
+        "todos": [
+            {
+                "id": 1,
+                "title": "Write report",
+                "status": "in-progress",
+                "priority": "high",
+                "due": "2026-12-24",
+                "labels": ["home", "urgent"],
+                "assignee": "Anna",
+            },
+            {
+                "id": 2,
+                "title": "Second",
+                "status": "todo",
+                "priority": "low",
+                "due": None,
+                "labels": [],
+            },
+        ],
+    }
+
+
+@pytest.mark.ui
+def test_edit_dialog_shows_current_values(board_server):
+    _seed_store(_edit_store())
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(board_server)
+        page.locator('article[data-id="1"] [data-action="edit-todo"]').click()
+
+        dialog = page.locator("#edit-todo-dialog")
+        assert dialog.evaluate("d => d.open")
+        assert dialog.locator('[data-role="edit-heading"]').text_content() == "Edit #1"
+        assert dialog.locator('input[name="id"]').input_value() == "1"
+        assert dialog.locator('input[name="title"]').input_value() == "Write report"
+        assert dialog.locator('select[name="status"]').input_value() == "in-progress"
+        assert dialog.locator('select[name="priority"]').input_value() == "high"
+        assert dialog.locator('input[name="due"]').input_value() == "2026-12-24"
+        assert dialog.locator('input[name="labels"]').input_value() == "home,urgent"
+        assert dialog.locator('input[name="assignee"]').input_value() == "Anna"
+        browser.close()
+
+
+@pytest.mark.ui
+def test_edit_dialog_saves_changes(board_server):
+    _seed_store(_edit_store())
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(board_server)
+        page.locator('article[data-id="1"] [data-action="edit-todo"]').click()
+
+        dialog = page.locator("#edit-todo-dialog")
+        dialog.locator('input[name="title"]').fill("Final report")
+        dialog.locator('select[name="status"]').select_option("done")
+        dialog.locator('select[name="priority"]').select_option("low")
+        dialog.locator('input[name="due"]').fill("2026-01-15")
+        dialog.locator('input[name="labels"]').fill("work, review")
+        dialog.locator('input[name="assignee"]').fill("Ben")
+        with page.expect_navigation():
+            dialog.locator('button[type="submit"]').click()
+
+        done_item = page.locator('section[data-status="done"] article[data-id="1"]')
+        assert done_item.count() == 1
+        assert "Final report" in (done_item.text_content() or "")
+        assert not page.locator("#edit-todo-dialog").evaluate("d => d.open")
+
+        stored = json.loads(Path(os.environ["TODO_FILE"]).read_text())["todos"][0]
+        assert stored == {
+            "id": 1,
+            "title": "Final report",
+            "status": "done",
+            "priority": "low",
+            "due": "2026-01-15",
+            "labels": ["review", "work"],
+            "assignee": "Ben",
+        }
+        browser.close()
+
+
+@pytest.mark.ui
+def test_edit_dialog_invalid_label_keeps_dialog_open(board_server):
+    _seed_store(_edit_store())
+    path = Path(os.environ["TODO_FILE"])
+    before = path.read_bytes()
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        edit_requests = []
+        page.on(
+            "request", lambda req: edit_requests.append(req.url) if "/edit" in req.url else None
+        )
+        page.goto(board_server)
+        page.locator('article[data-id="1"] [data-action="edit-todo"]').click()
+
+        dialog = page.locator("#edit-todo-dialog")
+        dialog.locator('input[name="labels"]').fill("kávé")
+        dialog.locator('button[type="submit"]').click()
+        page.wait_for_selector('#edit-todo-dialog input[name="labels"].is-invalid')
+
+        assert dialog.evaluate("d => d.open")
+        feedback = page.locator("#edit-todo-dialog .invalid-feedback")
+        assert feedback.text_content() == "invalid label: kávé"
+        assert not edit_requests
+        assert path.read_bytes() == before
+        browser.close()
+
+
+@pytest.mark.ui
+def test_edit_dialog_server_error_shown_in_dialog(board_server):
+    _seed_store(_edit_store())
+    path = Path(os.environ["TODO_FILE"])
+    before = path.read_bytes()
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.route(
+            "**/edit", lambda route: route.fulfill(status=400, body="invalid date: 2026-02-30")
+        )
+        page.goto(board_server)
+        page.locator('article[data-id="1"] [data-action="edit-todo"]').click()
+
+        dialog = page.locator("#edit-todo-dialog")
+        dialog.locator('input[name="title"]').fill("Changed")
+        dialog.locator('button[type="submit"]').click()
+
+        alert = dialog.locator('.alert.alert-danger[role="alert"]')
+        alert.wait_for()
+
+        assert dialog.evaluate("d => d.open")
+        assert alert.text_content() == "invalid date: 2026-02-30"
+        assert dialog.locator('input[name="title"]').input_value() == "Changed"
+        assert path.read_bytes() == before
+        browser.close()
+
+
+@pytest.mark.ui
+def test_edit_dialog_cancel_changes_nothing(board_server):
+    _seed_store(_edit_store())
+    path = Path(os.environ["TODO_FILE"])
+    before = path.read_bytes()
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        posts = []
+        page.on("request", lambda req: posts.append(req.url) if req.method == "POST" else None)
+        page.goto(board_server)
+        page.locator('article[data-id="1"] [data-action="edit-todo"]').click()
+
+        dialog = page.locator("#edit-todo-dialog")
+        dialog.locator('input[name="title"]').fill("Nope")
+        dialog.locator('[data-action="cancel"]').click()
+
+        assert not dialog.evaluate("d => d.open")
+        assert not posts
+        assert path.read_bytes() == before
+        browser.close()
+
+
+@pytest.mark.ui
+def test_edit_dialog_reopen_shows_other_item(board_server):
+    _seed_store(_edit_store())
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(board_server)
+
+        dialog = page.locator("#edit-todo-dialog")
+        page.locator('article[data-id="1"] [data-action="edit-todo"]').click()
+        # leave marks behind: an invalid label on item 1
+        dialog.locator('input[name="labels"]').fill("kávé")
+        dialog.locator('button[type="submit"]').click()
+        page.wait_for_selector('#edit-todo-dialog input[name="labels"].is-invalid')
+        dialog.locator('[data-action="cancel"]').click()
+        assert not dialog.evaluate("d => d.open")
+
+        page.locator('article[data-id="2"] [data-action="edit-todo"]').click()
+        assert dialog.evaluate("d => d.open")
+        assert dialog.locator('[data-role="edit-heading"]').text_content() == "Edit #2"
+        assert dialog.locator('input[name="title"]').input_value() == "Second"
+        assert dialog.locator('select[name="status"]').input_value() == "todo"
+        assert dialog.locator('select[name="priority"]').input_value() == "low"
+        assert dialog.locator('input[name="labels"]').input_value() == ""
+        assert dialog.locator('input[name="assignee"]').input_value() == ""
+        assert dialog.locator(".is-invalid").count() == 0
+        assert dialog.locator(".alert").count() == 0
+        browser.close()

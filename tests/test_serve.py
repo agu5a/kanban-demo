@@ -1262,7 +1262,9 @@ def test_items_have_no_move_form(board_server):
     with urllib.request.urlopen(board_server + "/") as resp:
         body = resp.read().decode("utf-8")
     assert 'action="/move"' not in body
-    assert not re.search(r'<select[^>]* name="status"', body)
+    # the edit dialog has its own status select (#78); the board itself has none
+    board = body.split('<dialog id="edit-todo-dialog"')[0]
+    assert not re.search(r'<select[^>]* name="status"', board)
     assert ">Move</button>" not in body
 
 
@@ -1272,7 +1274,7 @@ def test_board_shows_assignee(board_server):
     _write_store({"version": 3, "todos": [item]})
     with urllib.request.urlopen(board_server + "/") as resp:
         body = resp.read().decode("utf-8")
-    assert "#1 Review @&lt;Anna&gt;</article>" in body
+    assert "#1 Review @&lt;Anna&gt;<button" in body
     assert "<Anna>" not in body
 
 
@@ -1320,3 +1322,220 @@ def test_new_todo_dialog_has_label_hint(board_server):
     assignee_pos = after_labels.find('name="assignee"')
     assert assignee_pos != -1
     assert hint_pos < assignee_pos
+
+
+def _post_form(board_server, route, fields):
+    """POST a form to route without following the redirect; returns (status, headers, body)."""
+    req = urllib.request.Request(
+        board_server + route,
+        data=urllib.parse.urlencode(fields).encode(),
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        resp = _no_redirect_opener().open(req)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers, exc.read().decode("utf-8")
+    return resp.status, resp.headers, resp.read().decode("utf-8")
+
+
+def _full_item(todo_id, title="Write report", status="in-progress"):
+    item = _item(todo_id, title=title, status=status)
+    item.update(priority="high", due="2026-12-24", labels=["home", "urgent"], assignee="<Anna>")
+    return item
+
+
+def _article(body, todo_id):
+    match = re.search(rf'<article [^>]*data-id="{todo_id}"[^>]*>.*?</article>', body, re.DOTALL)
+    assert match, todo_id
+    return match.group(0)
+
+
+def _edit_dialog(body):
+    start = body.index('<dialog id="edit-todo-dialog">')
+    return body[start : body.index("</dialog>", start)]
+
+
+def test_board_items_have_edit_button_and_data(board_server):
+    full = _full_item(1, title="A & B", status="todo")
+    bare = _item(2, title="Bare")
+    _write_store({"version": 3, "todos": [full, bare]})
+    with urllib.request.urlopen(board_server + "/") as resp:
+        body = resp.read().decode("utf-8")
+
+    article = _article(body, 1)
+    assert 'data-title="A &amp; B"' in article
+    assert 'data-priority="high"' in article
+    assert 'data-due="2026-12-24"' in article
+    assert 'data-labels="home,urgent"' in article
+    assert 'data-assignee="&lt;Anna&gt;"' in article
+    assert article.endswith(
+        '<button type="button" class="btn btn-sm btn-link" data-action="edit-todo">Edit</button></article>'
+    )
+
+    bare_article = _article(body, 2)
+    assert 'data-due=""' in bare_article
+    assert 'data-labels=""' in bare_article
+    assert 'data-assignee=""' in bare_article
+    assert 'data-action="edit-todo"' in bare_article
+
+
+def test_board_has_edit_dialog(board_server):
+    with urllib.request.urlopen(board_server + "/") as resp:
+        body = resp.read().decode("utf-8")
+    dialog = _edit_dialog(body)
+    assert '<form method="post" action="/edit">' in dialog
+    assert '<h2 class="h5" data-role="edit-heading"></h2>' in dialog
+    assert '<input type="hidden" name="id">' in dialog
+    assert '<input class="form-control" id="edit-todo-title" name="title" required>' in dialog
+    assert (
+        '<select class="form-select" id="edit-todo-status" name="status">'
+        '<option value="todo">To do</option>'
+        '<option value="in-progress">In progress</option>'
+        '<option value="done">Done</option>'
+        "</select>"
+    ) in dialog
+    assert (
+        '<select class="form-select" id="edit-todo-priority" name="priority">'
+        '<option value="low">low</option>'
+        '<option value="normal">normal</option>'
+        '<option value="high">high</option>'
+        "</select>"
+    ) in dialog
+    assert '<input class="form-control" type="date" id="edit-todo-due" name="due">' in dialog
+    assert (
+        '<input class="form-control" id="edit-todo-labels" name="labels">'
+        '<div class="form-text">a-z, 0-9 and -, up to 20 characters each; separate labels with commas</div>'
+    ) in dialog
+    assert '<input class="form-control" id="edit-todo-assignee" name="assignee">' in dialog
+    assert '<button type="submit" class="btn btn-primary">Save</button>' in dialog
+    assert (
+        '<button type="button" class="btn btn-secondary" data-action="cancel">Cancel</button>'
+        in dialog
+    )
+    for field in ("title", "status", "priority", "due", "labels", "assignee"):
+        assert f'<label class="form-label" for="edit-todo-{field}">' in dialog
+
+
+def test_post_edit_updates_all_fields(board_server):
+    _write_store({"version": 3, "todos": [_item(1), _item(2, title="B"), _item(3)]})
+    before = _stored()
+    status, headers, _ = _post_form(
+        board_server,
+        "/edit",
+        {
+            "id": "2",
+            "title": "New",
+            "status": "done",
+            "priority": "high",
+            "due": "2026-12-24",
+            "labels": " urgent, Home ,home",
+            "assignee": "  Anna ",
+        },
+    )
+    assert status == 303
+    assert headers.get("Location") == "/"
+    after = _stored()
+    assert [t["id"] for t in after] == [1, 2, 3]
+    assert after[1] == {
+        "id": 2,
+        "title": "New",
+        "status": "done",
+        "priority": "high",
+        "due": "2026-12-24",
+        "labels": ["home", "urgent"],
+        "assignee": "Anna",
+    }
+    assert after[0] == before[0]
+    assert after[2] == before[2]
+
+
+def test_post_edit_clears_optional_fields(board_server):
+    item = _item(1)
+    item.update(due="2026-12-24", labels=["home"], assignee="Anna")
+    _write_store({"version": 3, "todos": [item]})
+    status, _, _ = _post_form(
+        board_server, "/edit", {"id": "1", "due": "", "labels": "", "assignee": ""}
+    )
+    assert status == 303
+    stored = _stored()[0]
+    assert stored["due"] is None
+    assert stored["labels"] == []
+    assert "assignee" not in stored
+
+
+def test_post_edit_missing_fields_keep_values(board_server):
+    item = _full_item(1)
+    _write_store({"version": 3, "todos": [item]})
+    status, _, _ = _post_form(board_server, "/edit", {"id": "1", "title": "Renamed"})
+    assert status == 303
+    expected = dict(item, title="Renamed")
+    assert _stored() == [expected]
+
+
+@pytest.mark.parametrize(
+    "fields,message",
+    [
+        ({"title": ""}, "title must not be empty"),
+        ({"status": "blocked"}, "invalid status: blocked"),
+        ({"priority": "urgent"}, "invalid priority: urgent"),
+        ({"due": "2026-02-30"}, "invalid date: 2026-02-30"),
+        ({"labels": "bad label"}, "invalid label: bad label"),
+        ({"assignee": "x" * 41}, "assignee too long"),
+    ],
+    ids=["empty-title", "bad-status", "bad-priority", "bad-date", "bad-label", "long-assignee"],
+)
+def test_post_edit_validation_400(board_server, fields, message):
+    _write_store({"version": 3, "todos": [_item(1)]})
+    path = Path(os.environ["TODO_FILE"])
+    before = path.read_bytes()
+    status, headers, body = _post_form(board_server, "/edit", {"id": "1", **fields})
+    assert status == 400
+    assert headers.get("Content-Type") == "text/plain; charset=utf-8"
+    assert body == message
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("bad", [None, "", "abc", "-1"], ids=["missing", "empty", "text", "minus"])
+def test_post_edit_bad_id_400(board_server, bad):
+    _write_store({"version": 3, "todos": [_item(1)]})
+    path = Path(os.environ["TODO_FILE"])
+    before = path.read_bytes()
+    fields = {"title": "X"}
+    if bad is not None:
+        fields["id"] = bad
+    status, _, body = _post_form(board_server, "/edit", fields)
+    assert status == 400
+    assert body == ""
+    assert path.read_bytes() == before
+
+
+def test_post_edit_unknown_id_404(board_server):
+    _write_store({"version": 3, "todos": [_item(1)]})
+    status, _, body = _post_form(board_server, "/edit", {"id": "999", "title": "X"})
+    assert status == 404
+    assert body == "Unknown id: 999"
+
+    path = Path(os.environ["TODO_FILE"])
+    path.unlink()
+    status, _, body = _post_form(board_server, "/edit", {"id": "999", "title": "X"})
+    assert status == 404
+    assert body == "Unknown id: 999"
+    assert not path.exists()
+
+
+def test_post_edit_sqlite_store(board_server, tmp_path, monkeypatch):
+    from todolib.store import load_todos, save_todos
+
+    path = tmp_path / "board.db"
+    monkeypatch.setenv("TODO_FILE", str(path))
+    save_todos(path, [_item(1), _item(2, title="B")])
+    status, _, _ = _post_form(
+        board_server, "/edit", {"id": "2", "title": "Changed", "priority": "high"}
+    )
+    assert status == 303
+    stored = load_todos(path)
+    assert [t["id"] for t in stored] == [1, 2]
+    assert stored[1]["title"] == "Changed"
+    assert stored[1]["priority"] == "high"
+    assert stored[0]["title"] == "Item"

@@ -9,10 +9,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from todolib.model import (
+    PRIORITIES,
     UnknownTodoId,
     _date_type,
     _next_id,
     _title_type,
+    find_todo,
     move_todo,
     parse_assignee,
     parse_labels,
@@ -42,11 +44,29 @@ HEADINGS = {
 STATIC_DIR = Path(__file__).parent / "static"
 
 
+LABELS_HINT = '<div class="form-text">a-z, 0-9 and -, up to 20 characters each; separate labels with commas</div>'
+
+
 def _render_todo(todo):
     todo_id = todo.get("id")
     title = todo.get("title", "")
     text = f"#{todo_id} {html.escape(title)}{html.escape(todo_suffixes(todo))}"
-    return f'<article class="list-group-item" data-id="{todo_id}" draggable="true">{text}</article>'
+    labels = todo.get("labels")
+    labels = labels if isinstance(labels, list) else []
+    # read back by the Edit dialog (board.js); every value is HTML-escaped
+    data = {
+        "title": title,
+        "priority": todo.get("priority") or "",
+        "due": todo.get("due") or "",
+        "labels": ",".join(str(label) for label in labels),
+        "assignee": todo.get("assignee") or "",
+    }
+    attrs = "".join(f' data-{name}="{html.escape(str(value))}"' for name, value in data.items())
+    edit = '<button type="button" class="btn btn-sm btn-link" data-action="edit-todo">Edit</button>'
+    return (
+        f'<article class="list-group-item" data-id="{todo_id}" draggable="true"{attrs}>'
+        f"{text}{edit}</article>"
+    )
 
 
 NEW_TODO_BUTTON = (
@@ -70,11 +90,45 @@ NEW_TODO_DIALOG = (
     '<input class="form-control" type="date" id="new-todo-due" name="due">'
     '<label class="form-label" for="new-todo-labels">Labels</label>'
     '<input class="form-control" id="new-todo-labels" name="labels">'
-    '<div class="form-text">a-z, 0-9 and -, up to 20 characters each; separate labels with commas</div>'
+    f"{LABELS_HINT}"
     '<label class="form-label" for="new-todo-assignee">Assignee</label>'
     '<input class="form-control" id="new-todo-assignee" name="assignee">'
     '<div class="d-flex gap-2 mt-3">'
     '<button type="submit" class="btn btn-primary">Create</button>'
+    '<button type="button" class="btn btn-secondary" data-action="cancel">Cancel</button>'
+    "</div>"
+    "</form>"
+    "</dialog>"
+)
+
+STATUS_OPTIONS = "".join(
+    f'<option value="{status}">{HEADINGS[status]}</option>' for status in STATUSES
+)
+PRIORITY_OPTIONS = "".join(
+    f'<option value="{priority}">{priority}</option>' for priority in PRIORITIES
+)
+
+# Opened per item by board.js (Edit button); the form posts to /edit
+EDIT_TODO_DIALOG = (
+    '<dialog id="edit-todo-dialog">'
+    '<form method="post" action="/edit">'
+    '<h2 class="h5" data-role="edit-heading"></h2>'
+    '<input type="hidden" name="id">'
+    '<label class="form-label" for="edit-todo-title">Title</label>'
+    '<input class="form-control" id="edit-todo-title" name="title" required>'
+    '<label class="form-label" for="edit-todo-status">Status</label>'
+    f'<select class="form-select" id="edit-todo-status" name="status">{STATUS_OPTIONS}</select>'
+    '<label class="form-label" for="edit-todo-priority">Priority</label>'
+    f'<select class="form-select" id="edit-todo-priority" name="priority">{PRIORITY_OPTIONS}</select>'
+    '<label class="form-label" for="edit-todo-due">Due</label>'
+    '<input class="form-control" type="date" id="edit-todo-due" name="due">'
+    '<label class="form-label" for="edit-todo-labels">Labels</label>'
+    '<input class="form-control" id="edit-todo-labels" name="labels">'
+    f"{LABELS_HINT}"
+    '<label class="form-label" for="edit-todo-assignee">Assignee</label>'
+    '<input class="form-control" id="edit-todo-assignee" name="assignee">'
+    '<div class="d-flex gap-2 mt-3">'
+    '<button type="submit" class="btn btn-primary">Save</button>'
     '<button type="button" class="btn btn-secondary" data-action="cancel">Cancel</button>'
     "</div>"
     "</form>"
@@ -147,8 +201,14 @@ def render_board(todos):
         "</head>"
         f"<body>{render_nav('/')}{NEW_TODO_BUTTON}"
         f'<main class="d-flex align-items-start gap-3 p-3">{sections_html}</main>'
-        f"{NEW_TODO_DIALOG}</body></html>\n"
+        f"{NEW_TODO_DIALOG}{EDIT_TODO_DIALOG}</body></html>\n"
     )
+
+
+def _parse_status(value):
+    if value not in STATUSES:
+        raise argparse.ArgumentTypeError(f"invalid status: {value}")
+    return value
 
 
 class BoardRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -261,7 +321,7 @@ class BoardRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlsplit(self.path)
-        if parsed.path not in ("/move", "/add"):
+        if parsed.path not in ("/move", "/add", "/edit"):
             self._send_error_text(404, "Not Found")
             return
 
@@ -274,6 +334,9 @@ class BoardRequestHandler(http.server.BaseHTTPRequestHandler):
         fields = parse_qs(raw, keep_blank_values=True)
         if parsed.path == "/add":
             self._add(fields)
+            return
+        if parsed.path == "/edit":
+            self._edit(fields)
             return
 
         id_values = fields.get("id")
@@ -339,6 +402,47 @@ class BoardRequestHandler(http.server.BaseHTTPRequestHandler):
                 }
             )
         )
+        save_todos(store_path(), todos)
+        self._redirect_home()
+
+    def _edit(self, fields):
+        """POST /edit: each field sent replaces the item's value (a missing one keeps it); rules of POST /add."""
+        id_raw = fields.get("id", [""])[0]
+        if not id_raw.isascii() or not id_raw.isdigit():
+            self._send_error_text(400, "")
+            return
+        todo_id = int(id_raw)
+
+        todos = self._load_store()
+        if todos is None:
+            return
+        todo = find_todo(todos, todo_id)
+        if todo is None:
+            self._send_error_text(404, f"Unknown id: {todo_id}")
+            return
+
+        try:
+            changes = {}
+            if "title" in fields:
+                changes["title"] = _title_type(fields["title"][0])
+            if "status" in fields:
+                changes["status"] = _parse_status(fields["status"][0])
+            if "priority" in fields:
+                changes["priority"] = parse_priority(fields["priority"][0])
+            if "due" in fields:
+                due_raw = fields["due"][0]
+                changes["due"] = _date_type(due_raw).isoformat() if due_raw else None
+            if "labels" in fields:
+                changes["labels"] = parse_labels(fields["labels"][0])
+            if "assignee" in fields:
+                assignee_raw = fields["assignee"][0].strip()
+                # None: unassigned; normalize_todo drops it on save
+                changes["assignee"] = parse_assignee(assignee_raw) if assignee_raw else None
+        except argparse.ArgumentTypeError as exc:
+            self._send_error_text(400, str(exc))
+            return
+
+        todo.update(changes)
         save_todos(store_path(), todos)
         self._redirect_home()
 

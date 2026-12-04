@@ -1,5 +1,7 @@
 // Board behaviour, loaded with `defer` from the page; no library, no inline script.
 // - New todo dialog: "New todo" opens it, Cancel and Escape (native <dialog>) close it without a request.
+// - Edit dialog: each item's Edit button fills it from the article's data-* attributes and opens it; Save posts to
+//   /edit, Cancel and Escape close it without a request.
 // - Drag and drop: an item dropped on another column is moved with POST /move, then the page reloads to show the
 //   server's state; on an error the item stays and the server's text is shown in an alert above the columns.
 
@@ -78,19 +80,10 @@ function _resetDialog(form) {
   }
 }
 
-function setUpNewTodoDialog() {
-  const dialog = document.getElementById("new-todo-dialog");
-  const open = document.querySelector('[data-action="new-todo"]');
-  if (!dialog || !open) {
-    return;
-  }
-  const form = dialog.querySelector("form");
+// Client-side checks, then a form-encoded POST to url; success (303 or 2xx) reloads the page, any other
+// answer keeps the dialog open and shows the server's text in an alert at the top of the form.
+function _submitForm(form, url) {
   form.noValidate = true;
-
-  open.addEventListener("click", () => dialog.showModal());
-  dialog.querySelector('[data-action="cancel"]').addEventListener("click", () => dialog.close());
-  dialog.addEventListener("close", () => _resetDialog(form));
-
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
 
@@ -110,7 +103,7 @@ function setUpNewTodoDialog() {
 
     let response;
     try {
-      response = await fetch("/add", {
+      response = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams(new FormData(form)),
@@ -129,6 +122,61 @@ function setUpNewTodoDialog() {
     const text = await response.text();
     _showFormError(form, text || `Error: HTTP ${response.status}`);
   });
+}
+
+function setUpNewTodoDialog() {
+  const dialog = document.getElementById("new-todo-dialog");
+  const open = document.querySelector('[data-action="new-todo"]');
+  if (!dialog || !open) {
+    return;
+  }
+  const form = dialog.querySelector("form");
+
+  open.addEventListener("click", () => dialog.showModal());
+  dialog.querySelector('[data-action="cancel"]').addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => _resetDialog(form));
+
+  _submitForm(form, "/add");
+}
+
+// Fields of the edit form, filled from the item's article; the status comes from its column.
+function _fillEditForm(form, article) {
+  const section = article.closest("section[data-status]");
+  const values = {
+    id: article.dataset.id,
+    title: article.dataset.title,
+    status: section.dataset.status,
+    priority: article.dataset.priority,
+    due: article.dataset.due,
+    labels: article.dataset.labels,
+    assignee: article.dataset.assignee,
+  };
+  for (const [name, value] of Object.entries(values)) {
+    form.querySelector(`[name="${name}"]`).value = value;
+  }
+}
+
+function setUpEditDialog() {
+  const dialog = document.getElementById("edit-todo-dialog");
+  if (!dialog) {
+    return;
+  }
+  const form = dialog.querySelector("form");
+  const heading = dialog.querySelector('[data-role="edit-heading"]');
+
+  for (const button of document.querySelectorAll('[data-action="edit-todo"]')) {
+    button.addEventListener("click", () => {
+      const article = button.closest("article[data-id]");
+      // clear marks and alerts left from the last time, then show this item's values
+      _resetDialog(form);
+      _fillEditForm(form, article);
+      heading.textContent = `Edit #${article.dataset.id}`;
+      dialog.showModal();
+    });
+  }
+  dialog.querySelector('[data-action="cancel"]').addEventListener("click", () => dialog.close());
+
+  _submitForm(form, "/edit");
 }
 
 function showError(message) {
@@ -205,5 +253,6 @@ function setUpDragAndDrop() {
 
 document.addEventListener("DOMContentLoaded", () => {
   setUpNewTodoDialog();
+  setUpEditDialog();
   setUpDragAndDrop();
 });
