@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -10,6 +11,8 @@ import todolib.cli
 import todolib.model
 import todolib.render
 import todolib.store
+
+REPO = Path(__file__).resolve().parent.parent
 
 
 def test_todo_reexports_public_names():
@@ -55,3 +58,26 @@ def test_entry_point_runs(tmp_path):
     )
     assert result.returncode == 0
     assert result.stdout.strip() == "No todos"
+
+
+def test_agents_md_lists_serve_command():
+    text = (REPO / "AGENTS.md").read_text(encoding="utf-8")
+    start = text.index("## Commands")
+    end = text.index("\n## ", start + 1)
+    section = text[start:end]
+    assert "python3 todo.py serve" in section
+    assert "--host 127.0.0.1" in section
+    assert "--port 8000" in section
+
+
+def test_vscode_settings_exclude_tool_folders():
+    settings = json.loads((REPO / ".vscode" / "settings.json").read_text(encoding="utf-8"))
+    exclude = settings["search.exclude"]
+    for pattern in [
+        "**/.venv",
+        "**/__pycache__",
+        "**/.pytest_cache",
+        "**/.ruff_cache",
+        "**/.scratch",
+    ]:
+        assert exclude[pattern] is True, pattern
