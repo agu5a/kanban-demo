@@ -32,8 +32,9 @@ Agents must not run these; they push, merge and edit the board.
   share (`PRIORITIES`, `_title_type`, `parse_priority`, `parse_label`, `parse_labels`), and `stats_counts` (the four
   statistics shared by `todo.py stats` and the web board's `/stats`)
 - `todolib/render.py` – `list` lines, `todo_suffixes`, export formats (json, csv, md)
-- `todolib/web.py` – web board (serve): columns, `POST /move` (move form), `POST /add` (the "New todo" dialog),
-  the shared navigation bar (`render_nav`), and the Statistics page (`/stats`, `render_stats`)
+- `todolib/web.py` – web board (serve): columns, `POST /move` (drag and drop), `POST /add` (the "New todo" dialog),
+  `POST /edit` (the Edit dialog on each item; missing fields keep their values), the shared navigation bar
+  (`render_nav`), and the Statistics page (`/stats`, `render_stats`)
 - `todolib/cli.py` – `cmd_<name>(args)` per subcommand, argparse types, `build_parser()`, `main()`
 - `todolib/static/` – static files served at `/static/<name>`: vendored Bootstrap 5.3.8 `bootstrap.min.css`
   (unchanged from the official dist; replace the file, never edit it) and our own `board.js` (opens the native
